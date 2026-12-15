@@ -202,10 +202,30 @@ const loadDiscordComponentSendRuntime = createLazyRuntimeModule(
   () => import("./send.components.js"),
 );
 
+function isDiscordVideoMediaUrl(mediaUrl: string | undefined): boolean {
+  const trimmed = mediaUrl?.trim();
+  if (!trimmed) {
+    return false;
+  }
+  let path: string;
+  try {
+    const { pathname } = new URL(trimmed);
+    path = pathname.slice(pathname.lastIndexOf("/") + 1);
+    try {
+      path = decodeURIComponent(path);
+    } catch {}
+  } catch {
+    path = trimmed.split(/[?#]/, 1)[0] ?? trimmed;
+  }
+  const normalized = normalizeLowercaseStringOrEmpty(path);
+  return DISCORD_VIDEO_MEDIA_EXTENSIONS.some((ext) => normalized.endsWith(ext));
+}
+
 const createDiscordOutbound = (
   replyTarget?: Pick<DiscordOutboundContext, "replyToId">,
 ): ChannelOutboundAdapter => ({
   deliveryMode: "direct",
+  sendPayloadGroupsMedia: true,
   chunker: (text, limit, ctx) =>
     chunkDiscordTextWithMode(text, {
       maxChars: limit,
@@ -346,6 +366,18 @@ const createDiscordOutbound = (
         ? (discordData.embeds as DiscordSendEmbeds)
         : undefined;
     if (!literalText && !componentSpec && !nativeComponents && !embeds?.length && !filename) {
+      if (
+        mediaUrls.length > 1 &&
+        !(payload.audioAsVoice ?? ctx.audioAsVoice) &&
+        !(payload.text?.trim() && mediaUrls.some(isDiscordVideoMediaUrl))
+      ) {
+        return completeDelivery(
+          await sendContext.send(sendContext.target, payload.text ?? "", {
+            ...sendContext.mediaOptions(undefined),
+            mediaUrls,
+          }),
+        );
+      }
       const result = await sendTextMediaPayload({
         channel: "discord",
         ctx: payloadContext,
@@ -455,37 +487,23 @@ const createDiscordOutbound = (
       }
       const options = prepared.options(reply);
       const mediaOptions = prepared.mediaOptions(ctx.mediaUrl, reply);
-      const trimmed = ctx.text.trim() && ctx.mediaUrl?.trim();
-      if (trimmed) {
-        let path: string;
-        try {
-          const { pathname } = new URL(trimmed);
-          path = pathname.slice(pathname.lastIndexOf("/") + 1);
-          try {
-            path = decodeURIComponent(path);
-          } catch {}
-        } catch {
-          path = trimmed.split(/[?#]/, 1)[0] ?? trimmed;
-        }
-        const normalized = normalizeLowercaseStringOrEmpty(path);
-        if (DISCORD_VIDEO_MEDIA_EXTENSIONS.some((ext) => normalized.endsWith(ext))) {
-          const captionResult = await send(target, ctx.text, options);
-          const mediaTarget = captionResult.receipt?.threadId
-            ? `channel:${captionResult.receipt.threadId}`
-            : target;
-          const mediaResult = await send(mediaTarget, "", {
-            ...mediaOptions,
-            reply: options.reply?.scope === "all" ? options.reply : undefined,
-          });
-          const threadId = captionResult.receipt?.threadId;
-          return toDiscordOutboundDeliveryResult({
-            ...(threadId ? captionResult : mediaResult),
-            receipt: createDiscordSendReceiptFromResults({
-              results: [captionResult, mediaResult],
-              threadId,
-            }),
-          });
-        }
+      if (ctx.text.trim() && isDiscordVideoMediaUrl(ctx.mediaUrl)) {
+        const captionResult = await send(target, ctx.text, options);
+        const mediaTarget = captionResult.receipt?.threadId
+          ? `channel:${captionResult.receipt.threadId}`
+          : target;
+        const mediaResult = await send(mediaTarget, "", {
+          ...mediaOptions,
+          reply: options.reply?.scope === "all" ? options.reply : undefined,
+        });
+        const threadId = captionResult.receipt?.threadId;
+        return toDiscordOutboundDeliveryResult({
+          ...(threadId ? captionResult : mediaResult),
+          receipt: createDiscordSendReceiptFromResults({
+            results: [captionResult, mediaResult],
+            threadId,
+          }),
+        });
       }
       return toDiscordOutboundDeliveryResult(await send(target, ctx.text, mediaOptions));
     },

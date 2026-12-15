@@ -2,6 +2,7 @@ import { PollLayoutType } from "discord-api-types/payloads/v10";
 import type { RESTAPIPoll } from "discord-api-types/rest/v10";
 import type { APIChannel } from "discord-api-types/v10";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
+import { expectDefined } from "openclaw/plugin-sdk/expect-runtime";
 import {
   extensionForMime,
   MediaFetchError,
@@ -12,8 +13,13 @@ import {
 import { loadOutboundMediaFromUrl } from "openclaw/plugin-sdk/outbound-media";
 import { requireRuntimeConfig } from "openclaw/plugin-sdk/plugin-config-runtime";
 import type { ChunkMode } from "openclaw/plugin-sdk/reply-chunking";
-import { resolveTextChunksWithFallback } from "openclaw/plugin-sdk/reply-payload";
+import {
+  appendReplyMediaFailures,
+  type ReplyMediaFailure,
+  resolveTextChunksWithFallback,
+} from "openclaw/plugin-sdk/reply-payload";
 import { normalizeStringEntries } from "openclaw/plugin-sdk/string-coerce-runtime";
+import { chunkItems } from "openclaw/plugin-sdk/text-chunking";
 import { isDiscordThreadChannelType } from "./channel-type.js";
 import { chunkDiscordTextWithMode } from "./chunk.js";
 import { createDiscordClient, resolveDiscordRest, type DiscordClientOpts } from "./client.js";
@@ -37,6 +43,7 @@ import { parseAndResolveDiscordTarget } from "./target-resolver.js";
 
 const DISCORD_TEXT_LIMIT = 2000;
 const DISCORD_MAX_STICKERS = 3;
+const DISCORD_MAX_ATTACHMENTS_PER_MESSAGE = 10;
 const DISCORD_POLL_MAX_ANSWERS = 10;
 const DISCORD_POLL_MAX_DURATION_HOURS = 32 * 24;
 const DISCORD_MISSING_PERMISSIONS = 50013;
@@ -342,43 +349,118 @@ async function sendDiscordChunks(
 
 type DiscordMediaSendParams = DiscordTextSendParams &
   DiscordOutboundMediaOpts & {
-    mediaUrl: string;
+    mediaUrls: readonly string[];
     filename?: string;
     maxBytes?: number;
     onMissingFile: (error: MediaFetchError) => Promise<never>;
   };
 
-async function sendDiscordMedia(params: DiscordMediaSendParams) {
-  const media = await loadOutboundMediaFromUrl(params.mediaUrl, {
-    maxBytes: params.maxBytes,
-    mediaAccess: params.mediaAccess,
-    mediaLocalRoots: params.mediaLocalRoots,
-    mediaReadFile: params.mediaReadFile,
-  }).catch((error: unknown) => {
-    if (error instanceof MediaFetchError && error.status === 404) {
-      return params.onMissingFile(error);
-    }
-    throw error;
-  });
-  const resolvedFileName =
-    params.filename?.trim() ||
-    media.fileName ||
-    (media.contentType ? `upload${extensionForMime(media.contentType) ?? ""}` : "") ||
-    "upload";
-  return sendDiscordChunks(params, {
-    files: [{ data: media.buffer, name: resolvedFileName, contentType: media.contentType }],
-    onRejected(error) {
-      if (!isDiscordUploadTooLargeError(error)) {
+type DiscordLoadedGroup = { files: DiscordFirstUpload["files"]; failures: ReplyMediaFailure[] };
+
+async function loadDiscordFiles(
+  params: DiscordMediaSendParams,
+  mediaUrls: readonly string[],
+  groupIndex: number,
+  missing: MediaFetchError[],
+): Promise<DiscordLoadedGroup> {
+  const files: DiscordFirstUpload["files"] = [];
+  const failures: ReplyMediaFailure[] = [];
+  for (const [index, mediaUrl] of mediaUrls.entries()) {
+    const media = await loadOutboundMediaFromUrl(mediaUrl, {
+      maxBytes: params.maxBytes,
+      mediaAccess: params.mediaAccess,
+      mediaLocalRoots: params.mediaLocalRoots,
+      mediaReadFile: params.mediaReadFile,
+    }).catch((error: unknown) => {
+      if (!(error instanceof MediaFetchError && error.status === 404)) {
         throw error;
       }
-      return sendDiscordChunks({
-        ...params,
-        text: buildDiscordUploadTooLargeFallbackText(params.text),
-        components: undefined,
-        embeds: undefined,
+      if (params.mediaUrls.length === 1) {
+        return params.onMissingFile(error);
+      }
+      missing.push(error);
+      failures.push({
+        code: "delivery-failed",
+        kind: "document",
+        label:
+          (URL.canParse(mediaUrl) ? new URL(mediaUrl).pathname : mediaUrl)
+            .split(/[\\/]/)
+            .findLast(Boolean) ??
+          `Attachment ${groupIndex * DISCORD_MAX_ATTACHMENTS_PER_MESSAGE + index + 1}`,
       });
-    },
-  });
+      return undefined;
+    });
+    if (!media) {
+      continue;
+    }
+    const resolvedFileName =
+      (!groupIndex && !index && params.filename?.trim()) ||
+      media.fileName ||
+      (media.contentType ? `upload${extensionForMime(media.contentType) ?? ""}` : "") ||
+      "upload";
+    files.push({ data: media.buffer, name: resolvedFileName, contentType: media.contentType });
+  }
+  return { files, failures };
+}
+
+async function sendDiscordMedia(params: DiscordMediaSendParams) {
+  const missing: MediaFetchError[] = [];
+  const result = await sendDiscordFileGroups(
+    params,
+    chunkItems(params.mediaUrls, DISCORD_MAX_ATTACHMENTS_PER_MESSAGE),
+    (mediaUrls, index) => loadDiscordFiles(params, mediaUrls, index, missing),
+  );
+  return { ...result, missing };
+}
+
+async function sendDiscordFileGroups<Group>(
+  params: DiscordTextSendParams,
+  groups: readonly Group[],
+  load: (group: Group, index: number) => Promise<DiscordLoadedGroup>,
+): Promise<DiscordChunkSendResult> {
+  let primary: DiscordChunkSendResult | undefined;
+  const platformMessageIds: string[] = [];
+  for (const [index, group] of groups.entries()) {
+    const { files, failures } = await load(group, index);
+    const text = appendReplyMediaFailures(index === 0 ? params.text : "", failures) ?? "";
+    const groupParams =
+      index === 0
+        ? { ...params, text }
+        : {
+            ...params,
+            text,
+            reply: params.reply?.scope === "all" ? params.reply : undefined,
+            components: undefined,
+            embeds: undefined,
+          };
+    const upload: DiscordFirstUpload | undefined = files.length
+      ? {
+          files,
+          onRejected(error) {
+            if (!isDiscordUploadTooLargeError(error)) {
+              throw error;
+            }
+            if (files.length > 1) {
+              return sendDiscordFileGroups(
+                groupParams,
+                files.map((file) => [file]),
+                async (single) => ({ files: single, failures: [] }),
+              );
+            }
+            return sendDiscordChunks({
+              ...groupParams,
+              text: buildDiscordUploadTooLargeFallbackText(groupParams.text),
+              components: undefined,
+              embeds: undefined,
+            });
+          },
+        }
+      : undefined;
+    const sent = await sendDiscordChunks(groupParams, upload);
+    primary ??= sent;
+    platformMessageIds.push(...sent.platformMessageIds);
+  }
+  return { ...expectDefined(primary, "a Discord media group result"), platformMessageIds };
 }
 
 function buildReactionIdentifier(emoji: { id?: string | null; name?: string | null }) {

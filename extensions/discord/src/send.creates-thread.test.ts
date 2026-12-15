@@ -95,19 +95,20 @@ it.each([false, true])("keeps chunked replies in one thread (explicit=%s)", asyn
       onDeliveryResult: explicit ? undefined : onDeliveryResult,
     },
   );
-  expect(postMock.mock.calls.map(([path]) => path)).toEqual([
-    ...(explicit ? [] : [Routes.threads("700")]),
-    Routes.channelMessages("701"),
-    Routes.channelMessages("701"),
-  ]);
+  expect(postMock.mock.calls.map(([path]) => path)).toEqual(
+    explicit
+      ? [Routes.channelMessages("701"), Routes.channelMessages("701")]
+      : [Routes.threads("700"), Routes.channelMessages("701")],
+  );
   if (!explicit) {
+    expect(requestBody(postMock, 1).files).toHaveLength(2);
     expect(onDeliveryResult.mock.calls.map(([delivery]) => delivery.target)).toEqual(
-      Array.from({ length: 3 }, () => ({ kind: "channel", id: "701" })),
+      Array.from({ length: 2 }, () => ({ kind: "channel", id: "701" })),
     );
   }
   expect(result?.receipt?.threadId).toBe(explicit ? undefined : "701");
   expect(result?.receipt).toMatchObject({
-    platformMessageIds: explicit ? ["message-2"] : ["starter", "message-1", "message-2"],
+    platformMessageIds: explicit ? ["message-2"] : ["starter", "message-1"],
   });
 });
 

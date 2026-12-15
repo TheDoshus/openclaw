@@ -638,6 +638,161 @@ it.each([
   expect(postMock).not.toHaveBeenCalled();
 });
 
+function albumUrls(count: number) {
+  return Array.from({ length: count }, (_, index) => `https://example.org/${index}.png`);
+}
+
+function postedMessages(postMock: ReturnType<typeof makeDiscordRest>["postMock"]) {
+  return postMock.mock.calls.map((_, index) => {
+    const body = requestBody(postMock, index);
+    return { content: body.content, files: body.files, replyTo: body.message_reference };
+  });
+}
+
+function expectedMessage(fileCount: number, first: boolean) {
+  return {
+    content: first ? "Album" : undefined,
+    files: Array.from({ length: fileCount }, () => expect.objectContaining({ name: "photo.jpg" })),
+    replyTo: first ? { message_id: "prompt", fail_if_not_exists: false } : undefined,
+  };
+}
+
+it.each([
+  { count: 3, sizes: [3] },
+  { count: 12, sizes: [10, 2] },
+])("uploads $count files in messages of $sizes", async ({ count, sizes }) => {
+  const ids = sizes.map((_, index) => `album-${index + 1}`);
+  const { send, postMock } = sendHarness(ids);
+  const onDeliveryResult = vi.fn();
+  const result = await send("Album", {
+    mediaUrls: albumUrls(count),
+    reply: { messageId: "prompt", scope: "first" },
+    onDeliveryResult,
+  });
+  expect(postedMessages(postMock)).toEqual(
+    sizes.map((size, index) => expectedMessage(size, index === 0)),
+  );
+  expect(result.receipt.platformMessageIds).toEqual(ids);
+  expect(onDeliveryResult.mock.calls.map(([part]) => part.messageId)).toEqual(ids);
+});
+
+it("sends one file per message when Discord rejects a group as too large", async () => {
+  const ids = ["file-1", "file-2", "file-3"];
+  const { send, postMock } = sendHarness(ids, undefined, discordApiError(400, { code: "40005" }));
+  const result = await send("Album", {
+    mediaUrls: albumUrls(3),
+    reply: { messageId: "prompt", scope: "first" },
+  });
+  expect(postedMessages(postMock)).toEqual([
+    expectedMessage(3, true),
+    expectedMessage(1, true),
+    expectedMessage(1, false),
+    expectedMessage(1, false),
+  ]);
+  expect(result.receipt.platformMessageIds).toEqual(ids);
+});
+
+it("reports a posted group before a later group fails, and rethrows that failure", async () => {
+  const { rest, postMock } = makeDiscordRest();
+  const failure = discordApiError(400, { code: 50035 });
+  queue(postMock, { id: "album-1", channel_id: "789" }, failure);
+  const onDeliveryResult = vi.fn();
+  await expect(
+    sendMessageDiscord("channel:789", "Album", {
+      ...clientOptions(rest),
+      mediaUrls: albumUrls(12),
+      onDeliveryResult,
+    }),
+  ).rejects.toBe(failure);
+  expect(postMock).toHaveBeenCalledTimes(2);
+  expect(onDeliveryResult.mock.calls.map(([part]) => part.messageId)).toEqual(["album-1"]);
+});
+
+function loadsBeforeLastFile(count: number) {
+  for (let index = 0; index < count; index++) {
+    vi.mocked(loadWebMedia).mockResolvedValueOnce({
+      buffer: Buffer.from("img"),
+      fileName: "photo.jpg",
+      contentType: "image/jpeg",
+      kind: "image",
+    });
+  }
+}
+
+const receipt = (name: string) => `⚠️ ${name}: Delivery failed. Try sending this file again.`;
+
+it("posts a group's other files with a receipt naming the missing one, then the next group", async () => {
+  const { send, postMock } = sendHarness(["album-1", "album-2"]);
+  missingFile();
+  await expect(send("Album", { mediaUrls: albumUrls(12) })).rejects.toMatchObject({
+    sentBeforeError: true,
+    deliveryResult: { messageIds: ["album-1", "album-2"] },
+  });
+  expect(postedMessages(postMock)).toEqual([
+    { ...expectedMessage(9, true), content: `Album\n${receipt("0.png")}`, replyTo: undefined },
+    expectedMessage(2, false),
+  ]);
+});
+
+it("posts a group before fetching the next; a group whose files are all missing posts its receipt", async () => {
+  const { send, postMock } = sendHarness(["album-1", "receipt"]);
+  loadsBeforeLastFile(10);
+  missingFile();
+  missingFile();
+  const onDeliveryResult = vi.fn();
+  const reply = { messageId: "prompt", scope: "all" } as const;
+  await expect(
+    send("Album", { mediaUrls: albumUrls(12), reply, onDeliveryResult }),
+  ).rejects.toMatchObject({
+    sentBeforeError: true,
+    deliveryResult: { messageIds: ["album-1", "receipt"] },
+  });
+  expect(onDeliveryResult.mock.calls.map(([part]) => part.receipt.parts[0].kind)).toEqual([
+    "media",
+    "text",
+  ]);
+  const replyTo = { message_id: "prompt", fail_if_not_exists: false };
+  expect(postedMessages(postMock)).toEqual([
+    expectedMessage(10, true),
+    { content: `${receipt("10.png")}\n${receipt("11.png")}`, files: undefined, replyTo },
+  ]);
+  const [firstPost = Number.POSITIVE_INFINITY] = postMock.mock.invocationCallOrder;
+  expect(vi.mocked(loadWebMedia).mock.invocationCallOrder[10]).toBeGreaterThan(firstPost);
+});
+
+it("a forum post with a missing file still posts every group and the text after its caption", async () => {
+  const { send, postMock } = sendHarness([], ChannelType.GuildForum);
+  queue(
+    postMock,
+    { id: "thread", message: { id: "starter" } },
+    { id: "album-1", channel_id: "thread" },
+    { id: "album-2", channel_id: "thread" },
+    { id: "tail", channel_id: "thread" },
+  );
+  loadsBeforeLastFile(10);
+  missingFile();
+  const ids = ["starter", "album-1", "album-2", "tail"];
+  await expect(send("a".repeat(4000) + "end", { mediaUrls: albumUrls(12) })).rejects.toMatchObject({
+    sentBeforeError: true,
+    deliveryResult: { threadId: "thread", messageIds: ids },
+  });
+  expect(requestBody(postMock, 1).files).toHaveLength(10);
+  expect(requestBody(postMock, 2)).toMatchObject({ content: receipt("10.png") });
+  expect(requestBody(postMock, 2).files).toHaveLength(1);
+  expect(requestBody(postMock, 3).content).toBe("end");
+});
+
+it("reports a posted group before a later file fails to load, and rethrows that failure", async () => {
+  const { send, postMock } = sendHarness(["album-1"]);
+  const failure = new MediaFetchError("http_error", "unavailable", { status: 503 });
+  loadsBeforeLastFile(11);
+  vi.mocked(loadWebMedia).mockRejectedValueOnce(failure);
+  const onDeliveryResult = vi.fn();
+  await expect(send("Album", { mediaUrls: albumUrls(12), onDeliveryResult })).rejects.toBe(failure);
+  expect(postMock).toHaveBeenCalledOnce();
+  expect(onDeliveryResult.mock.calls.map(([part]) => part.messageId)).toEqual(["album-1"]);
+});
+
 it("preserves implicit reply scope and delivery progress in upload fallback chunks", async () => {
   const { send, postMock } = sendHarness(
     ["fallback-1", "fallback-2"],

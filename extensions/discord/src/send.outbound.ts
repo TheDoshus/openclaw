@@ -46,6 +46,7 @@ import { parseAndResolveDiscordTarget } from "./target-resolver.js";
 type DiscordSendOpts = Omit<DiscordReactOpts, "timeoutMs"> &
   DiscordOutboundMediaOpts & {
     mediaUrl?: string;
+    mediaUrls?: readonly string[];
     filename?: string;
     reply?: DiscordReplyReference;
     textLimit?: number;
@@ -148,6 +149,11 @@ export async function sendMessageDiscord(
       onPlatformSendDispatch: opts.onPlatformSendDispatch,
       assertPlatformSendAuthorized: opts.assertPlatformSendAuthorized,
     };
+    const mediaUrls = opts.mediaUrls?.length
+      ? opts.mediaUrls.filter(Boolean)
+      : opts.mediaUrl
+        ? [opts.mediaUrl]
+        : [];
     const mediaSendOptions = {
       filename: opts.filename,
       mediaAccess: opts.mediaAccess,
@@ -177,6 +183,10 @@ export async function sendMessageDiscord(
       } catch (sendError) {
         cause = sendError;
       }
+      return throwPartialDelivery(cause);
+    }
+
+    function throwPartialDelivery(cause: unknown): never {
       const receipt = deliveryReceipt();
       if (!receipt.platformMessageIds.length) {
         throw cause;
@@ -198,7 +208,7 @@ export async function sendMessageDiscord(
           cfg,
           rest,
           token,
-          hasMedia: Boolean(opts.mediaUrl),
+          hasMedia: mediaUrls.length > 0,
         });
       }
     }
@@ -277,20 +287,24 @@ export async function sendMessageDiscord(
 
       await sendWithError(threadId, async () => {
         let textChunks = remainingChunks;
-        if (opts.mediaUrl) {
+        let missing: readonly Error[] = [];
+        if (mediaUrls.length) {
           const [mediaCaption, ...afterMediaChunks] = remainingChunks;
-          await sendDiscordMedia({
+          ({ missing } = await sendDiscordMedia({
             ...textSendOptions,
             ...mediaSendOptions,
             channelId: threadId,
             text: mediaCaption ?? "",
-            mediaUrl: opts.mediaUrl,
+            mediaUrls,
             onMissingFile: (error) => sendMissingFileText(error, remainingChunks),
-          });
+          }));
           textChunks = afterMediaChunks;
         }
         for (const chunk of textChunks) {
           await sendDiscordText({ ...textSendOptions, channelId: threadId, text: chunk });
+        }
+        if (missing[0]) {
+          throwPartialDelivery(missing[0]);
         }
       });
 
@@ -311,14 +325,16 @@ export async function sendMessageDiscord(
         components: opts.components,
         embeds: opts.embeds,
       };
-      return opts.mediaUrl
-        ? await sendDiscordMedia({
-            ...message,
-            ...mediaSendOptions,
-            mediaUrl: opts.mediaUrl,
-            onMissingFile: (error) => sendMissingFileText(error, [textWithMentions]),
-          })
-        : await sendDiscordText(message);
+      if (!mediaUrls.length) {
+        return await sendDiscordText(message);
+      }
+      const sent = await sendDiscordMedia({
+        ...message,
+        ...mediaSendOptions,
+        mediaUrls,
+        onMissingFile: (error) => sendMissingFileText(error, [textWithMentions]),
+      });
+      return sent.missing[0] ? throwPartialDelivery(sent.missing[0]) : sent;
     });
 
     recordChannelActivity({

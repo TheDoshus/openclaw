@@ -571,6 +571,83 @@ it("sends component payload media sequences with the component message first", a
   expect(result).toEqual(sendResult("msg-2"));
 });
 
+it("sends a plain multi-file payload as one grouped Discord send", async () => {
+  const media = trustedMedia();
+  const mediaUrls = ["./one.png", "./two.png", "./three.png"];
+
+  await sendPayload({ text: "album", mediaUrls }, { ...media, ...firstReply });
+
+  expect(sendMessage).toHaveBeenCalledOnce();
+  const options = expectMessage("album");
+  expect(options.mediaUrls).toEqual(mediaUrls);
+  expect(options.reply).toEqual({ messageId: "reply-1", scope: "first" });
+  expectMediaAuthority(options, media);
+});
+
+it.each([
+  {
+    name: "a captioned video",
+    payload: { text: "clip", mediaUrls: ["/tmp/render.mp4", "/tmp/still.png"] },
+    audioAsVoice: undefined,
+    messages: [
+      ["clip", undefined],
+      ["", "/tmp/render.mp4"],
+      ["", "/tmp/still.png"],
+    ],
+    voices: [],
+  },
+  {
+    name: "text with a later video",
+    payload: { text: "clip", mediaUrls: ["/tmp/still.png", "/tmp/render.mp4"] },
+    audioAsVoice: undefined,
+    messages: [
+      ["clip", "/tmp/still.png"],
+      ["", "/tmp/render.mp4"],
+    ],
+    voices: [],
+  },
+  {
+    name: "context voice",
+    payload: { mediaUrls: ["/tmp/one.ogg", "/tmp/two.ogg"] },
+    audioAsVoice: true,
+    messages: [],
+    voices: ["/tmp/one.ogg", "/tmp/two.ogg"],
+  },
+])("keeps one send per file for $name", async ({ payload, audioAsVoice, messages, voices }) => {
+  await sendPayload(payload, { audioAsVoice });
+
+  expect(
+    sendMessage.mock.calls.map((call, index) => [
+      call[1],
+      mockObjectArg(sendMessage, index).mediaUrl,
+    ]),
+  ).toEqual(messages);
+  expect(sendVoice.mock.calls.map((call) => call[1])).toEqual(voices);
+});
+
+it.each([
+  { name: "a custom filename", discord: { filename: "report.png" } },
+  { name: "embeds", discord: { embeds: [{ title: "Preview" }] } },
+  { name: "literal text", discord: { literalText: true } },
+  { name: "native components", discord: { components: [{ type: 1, components: [] }] } },
+])("keeps one file per send with $name", async ({ discord }) => {
+  await sendPayload({
+    text: "album",
+    mediaUrls: ["/tmp/one.png", "/tmp/two.png"],
+    channelData: { discord },
+  });
+
+  expect(
+    sendMessage.mock.calls.map((_, index) => {
+      const options = mockObjectArg(sendMessage, index);
+      return [options.mediaUrl, options.mediaUrls];
+    }),
+  ).toEqual([
+    ["/tmp/one.png", undefined],
+    ["/tmp/two.png", undefined],
+  ]);
+});
+
 it("delivers complete authored title through native presentation components", async () => {
   const text = `${"x".repeat(1996)} \n  TAIL_NOT_DELIVERED`;
   const presentation = adaptPresentation({ title: text, blocks: [] });

@@ -107,15 +107,13 @@ describe("durable Discord forum batches", () => {
       const target = threadId ?? "701";
       const messagePath = `/v10/channels/${target}/messages`;
       expect(actual).toMatchObject({
-        postPaths: [threadId ? messagePath : "/v10/channels/700/threads", messagePath, messagePath],
+        postPaths: [threadId ? messagePath : "/v10/channels/700/threads", messagePath],
         deliveredThreadIds: [target, target],
         result: {
           status: "sent",
           receipt: {
             threadId: target,
-            platformMessageIds: threadId
-              ? ["message-1", "message-2", "message-3"]
-              : ["starter-1", "message-1", "message-2"],
+            platformMessageIds: threadId ? ["message-1", "message-2"] : ["starter-1", "message-1"],
           },
         },
       });
