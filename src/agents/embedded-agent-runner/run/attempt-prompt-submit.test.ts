@@ -1,4 +1,5 @@
 import path from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDeferred } from "../../../../test/helpers/promise.js";
 import {
@@ -137,6 +138,31 @@ describe("submitEmbeddedAttemptPrompt", () => {
     ]);
     expect(session.agent.transformContext).toBe(transformContext);
   });
+
+  it.each([
+    { stopReason: "stop", rows: ["message", "custom", "message"] },
+    { stopReason: "length", rows: ["message", "custom", "message"] },
+    { stopReason: "toolUse", rows: ["message", "custom", "message"] },
+    { stopReason: "error", rows: ["message", "message"] },
+    { stopReason: "aborted", rows: ["message", "message"] },
+  ] as const)(
+    "waits for onReplyCompleted before a completed reply is saved ($stopReason)",
+    async ({ stopReason, rows }) => {
+      const sessionManager = SessionManager.inMemory();
+      const { session } = await createTestSession({ sessionManager });
+      streamMocks.streamSimple.mockImplementation((model) =>
+        createAssistantResultStream(createAssistant(model, "reply", stopReason)),
+      );
+      await submitSession(session, {
+        onReplyCompleted: async () => {
+          await nextTurn();
+          sessionManager.appendCustomEntry("reply-completed");
+        },
+      });
+      const saved = sessionManager.getEntries().map(({ type }) => type);
+      expect(saved.slice(saved.indexOf("message"))).toEqual(rows);
+    },
+  );
 
   it("withholds the model prompt when a scheduled notice cannot be handed off", async () => {
     const input = createBaseInput();

@@ -90,9 +90,12 @@ function recordsContextHandoff(message: AgentMessage): boolean {
 }
 
 export function mayHoldPartialMeasurement(messages: readonly AgentMessage[], route: string) {
+  const answers = createReplayAnswerPredicate(messages);
   return messages.some((message) => {
     const answeredBy = messageRoute(message);
-    return answeredBy !== undefined && (answeredBy !== route || recordsContextHandoff(message));
+    return answeredBy === route
+      ? recordsContextHandoff(message)
+      : answeredBy !== undefined && answers(message);
   });
 }
 

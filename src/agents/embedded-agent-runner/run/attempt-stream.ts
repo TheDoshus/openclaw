@@ -447,7 +447,7 @@ export function installEmbeddedAttemptStreamGuards(
   const outdatedPrefixLength = ({ messages }: Parameters<StreamFn>[1]) => {
     const summary = session.messages.findLast(({ role }) => role === "compactionSummary");
     const changedAt = Math.max(
-      ...[summary?.timestamp, input.prepared.sessionRuntime.state.restoredTools?.savedAt].map(
+      ...[summary?.timestamp, input.prepared.sessionRuntime.state.restoredTools?.since].map(
         (time) => new Date(time ?? 0).getTime(),
       ),
     );

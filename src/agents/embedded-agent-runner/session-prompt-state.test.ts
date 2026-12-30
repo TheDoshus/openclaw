@@ -42,6 +42,7 @@ import {
   retainEmbeddedSessionPromptState,
   readSessionSentTools,
   readSessionToolReservations,
+  restartSessionSystemPrompt,
   retireSessionSystemPrompt,
 } from "./session-prompt-state.js";
 import {
@@ -1208,6 +1209,34 @@ describe("session tool surface", () => {
       "read",
     ]);
     expect(fixture.state.pendingToolSurface).toBeUndefined();
+  });
+
+  it.each([
+    ["marker", 0],
+    ["pin", 1],
+  ])("saves a restart once after its %s could not be written", async (_name, failing) => {
+    const entries: SessionEntry[] = [];
+    const write = checkpointWriter(entries);
+    let writes = 0;
+    const append = (customType: string, data: unknown) => {
+      if (writes++ === failing) {
+        throw new Error("database is locked");
+      }
+      return write(customType, data);
+    };
+    surface([tool("read")]);
+    fixture.state.systemPromptRouteKey = "another route";
+    fixture.prepare("Base.", entries).commit();
+    const restart = () => restartSessionSystemPrompt(fixture.state, append);
+    await expect(restart()).rejects.toThrow("database is locked");
+    await restart();
+    await persistSessionSystemPrompt(fixture.state, append);
+    expect(entries).toMatchObject([
+      { data: { restart: true, routeKey } },
+      { data: { restart: false, prefix: "Base.", routeKey, tools: [{ name: "read" }] } },
+    ]);
+    fixture.state.systemPrompt = undefined;
+    expect(fixture.prepare("Base.", entries).seriesStatus).toBe("pinned");
   });
 
   it("holds the series tool set and definitions when a cron turn builds more tools", async () => {

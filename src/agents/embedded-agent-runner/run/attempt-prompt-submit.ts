@@ -124,6 +124,7 @@ export async function submitEmbeddedAttemptPrompt(input: {
     extendsRequest?: MeasuredRequestContext,
   ) => RequestContextObservation | undefined | Promise<RequestContextObservation | undefined>;
   persistToolResultProjections: () => Promise<void>;
+  onReplyCompleted?: () => Promise<void>;
   recordPrepWait?: (name: string, startedAt: number) => void;
   startProviderRequestPreparation?: () => void;
   prependContext?: string;
@@ -341,11 +342,17 @@ export async function submitEmbeddedAttemptPrompt(input: {
             input.onForegroundRequest?.();
           }
           const stream = await baseStreamFn(model, requestContext, requestOptions);
-          const handoff = foregroundRequest ? input.contextHandoff?.record : undefined;
-          if (handoff) {
-            // Later turns of this model's run keep the view only when its replies record it.
+          if (foregroundRequest) {
+            const handoff = input.contextHandoff?.record;
             const result = stream.result.bind(stream);
-            stream.result = async () => withContextHandoff(await result(), handoff);
+            stream.result = async () => {
+              const reply = await result();
+              if (reply.stopReason !== "error" && reply.stopReason !== "aborted") {
+                await input.onReplyCompleted?.();
+              }
+              // Later turns of this model's run keep the view only when its replies record it.
+              return handoff ? withContextHandoff(reply, handoff) : reply;
+            };
           }
           return stream;
         },

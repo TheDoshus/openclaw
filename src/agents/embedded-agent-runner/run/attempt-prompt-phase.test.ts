@@ -39,6 +39,7 @@ import {
 } from "../../sessions/agent-session-loop-correctness.test-support.js";
 import { SessionManager } from "../../sessions/session-manager.js";
 import { buildUsageWithNoCost } from "../../stream-message-shared.js";
+import { log } from "../logger.js";
 import { clearProviderPromptState, getProviderPromptState } from "../provider-prompt-state.js";
 import {
   createToolResultPromptProjectionState,
@@ -717,6 +718,51 @@ describe("runEmbeddedAttemptPromptPhase", () => {
       "submit",
       "stop-steering",
     ]);
+  });
+
+  it("saves a waiting system prompt with a completed reply, or with the next when that fails", async () => {
+    const fixture = createFixture();
+    const routeKey = "anthropic/claude-opus-5/anthropic-messages";
+    const sessionManager = SessionManager.inMemory();
+    using promptStateLease = retainEmbeddedSessionPromptState("phase-route-restart");
+    const state = promptStateLease.state;
+    prepareSessionSystemPrompt({
+      state,
+      routeKey,
+      systemPrompt: "## Tools\nread",
+      entries: sessionManager.getBranch(),
+    }).commit();
+    const runtime = fixture.input.prepared.sessionRuntime;
+    runtime.sessionManager = sessionManager;
+    runtime.sessionPromptState = state;
+    const write = vi.spyOn(fixture.input.sessionLock, "withOwnedTranscriptWrite");
+    using warn = vi.spyOn(log, "warn").mockImplementation(() => {});
+    const checkpoints = () =>
+      sessionManager
+        .getBranch()
+        .map((entry) => (entry.type === "custom" ? entry.data : entry.type));
+    const saved: unknown[] = [];
+    mocks.submitPrompt.mockImplementation(async (input: PromptSubmissionCall) => {
+      write.mockClear().mockRejectedValueOnce(new Error("run stopped"));
+      for (const reply of ["not saved", "saved", "nothing left to save"]) {
+        await input.onReplyCompleted?.();
+        saved.push([reply, checkpoints(), write.mock.calls.length]);
+      }
+    });
+
+    await runEmbeddedAttemptPromptPhase(fixture.input, fixture.promptState);
+
+    const rows = [
+      { restart: true, routeKey },
+      expect.objectContaining({ restart: false, routeKey, prefix: "## Tools\nread" }),
+    ];
+    expect(saved).toEqual([
+      ["not saved", [], 1],
+      ["saved", rows, 2],
+      ["nothing left to save", rows, 2],
+    ]);
+    expect(fixture.readState().promptError).toBeNull();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("run stopped"));
   });
 
   it("withholds llm_input and model submission when the notice handoff fails", async () => {

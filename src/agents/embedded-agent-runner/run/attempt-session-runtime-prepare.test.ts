@@ -166,6 +166,7 @@ import {
   readSessionPinnedTools,
   readSessionToolReservations,
   readSessionToolSnapshot,
+  restartSessionSystemPrompt,
 } from "../session-prompt-state.js";
 import { SYSTEM_PROMPT_UPDATE_HEADER } from "../session-prompt-update.js";
 import { resolveSessionToolPolicyDigest } from "../session-tool-checkpoint.js";
@@ -1223,19 +1224,19 @@ describe("prepareEmbeddedAttemptSessionRuntime", () => {
     },
   );
 
-  it.each(["unadmitted", "append-rejected", "committed-then-rejected"] as const)(
-    "re-pins the current rendering after a route retirement is %s",
+  it.each(["unanswered", "append-rejected", "committed-then-rejected"] as const)(
+    "keeps the pinned rendering until another route's restart is saved (%s)",
     async (interruption) => {
       const fixture = createHistoryFixture([]);
       const { entries, agentState, recordUpdate } = fixture;
-      let interruptRetirement = false;
+      let interruptRestart = false;
       const appendCustomEntryAsync = async (customType: string, data: unknown) => {
-        if (interruptRetirement && interruption === "append-rejected") {
-          throw new Error("retirement append rejected");
+        if (interruptRestart && interruption === "append-rejected") {
+          throw new Error("restart append rejected");
         }
         await fixture.appendCustomEntryAsync(customType, data);
-        if (interruptRetirement && interruption === "committed-then-rejected") {
-          throw new Error("retirement append committed before rejection");
+        if (interruptRestart && interruption === "committed-then-rejected") {
+          throw new Error("restart append committed before rejection");
         }
       };
       Object.assign(fixture.sessionManager, {
@@ -1255,29 +1256,116 @@ describe("prepareEmbeddedAttemptSessionRuntime", () => {
 
       fixture.input.attempt.modelId = "route-S";
       const secondRuntime = await fixture.prepare();
-      interruptRetirement = true;
-      const preparedS = secondRuntime.prepareSystemPromptUpdate!("## Policy\nS");
-      if (interruption === "unadmitted") {
-        await preparedS;
-      } else {
-        await expect(preparedS).rejects.toThrow("retirement append");
+      Object.assign(secondRuntime.sessionPromptState, { pendingToolSurface: { tools: [] } });
+      for (const text of ["## Policy\nS", "## Policy\nT"]) {
+        const preparedS = await secondRuntime.prepareSystemPromptUpdate!(text, true);
+        expect(preparedS).toMatchObject({ restart: true, systemPrompt: text, update: undefined });
+        expectDefined(preparedS.commit, "in-history prompt commit")();
       }
-      interruptRetirement = false;
+      if (interruption !== "unanswered") {
+        interruptRestart = true;
+        await expect(
+          restartSessionSystemPrompt(secondRuntime.sessionPromptState, appendCustomEntryAsync),
+        ).rejects.toThrow("restart append");
+        interruptRestart = false;
+      }
+      const saved = interruption === "committed-then-rejected";
+      const history = buildSessionContext(entries).messages;
+      expect(history).toHaveLength(saved ? 0 : 1);
+      agentState.messages = history;
       fixture.input.attempt.modelId = routeR;
       const resumedRuntime = await fixture.prepare();
+      expect(resumedRuntime.sessionPromptState.pendingToolSurface).toBeUndefined();
       const resumed = await resumedRuntime.prepareSystemPromptUpdate!("## Policy\nB", true);
-      expect(resumed).toMatchObject({ restart: true });
-      expect(resumed.systemPrompt).toBe("## Policy\nB");
+      const prefix = saved ? "## Policy\nB" : "## Policy\nA";
+      expect(resumed).toMatchObject({ restart: saved, systemPrompt: prefix });
       expect(resumed.update).toBeUndefined();
-      expect(agentState.messages).toEqual([]);
+      expect(agentState.messages).toEqual(history);
       expectDefined(resumed.commit, "in-history prompt commit")();
       await persistSessionSystemPrompt(resumedRuntime.sessionPromptState, appendCustomEntryAsync);
       expect(entries.at(-1)).toMatchObject({
-        data: { prefix: "## Policy\nB", renderedPrefix: "## Policy\nB" },
+        data: { prefix, renderedPrefix: "## Policy\nB" },
       });
-      expect(buildSessionContext(entries).messages).toEqual([]);
     },
   );
+
+  it.each([
+    { reason: "new", saved: [{ data: { restart: true } }] },
+    { reason: "history", saved: [{ data: { restart: true } }] },
+    { reason: "model-change", saved: [{ data: { restart: true } }] },
+    { reason: "requester-mcp-listing", saved: [{ data: { restart: true } }] },
+    { reason: "route:surface", saved: [] },
+  ] as const)(
+    "saves a restart before its request unless only the route changed ($reason)",
+    async ({ reason, saved }) => {
+      const fixture = createHistoryFixture([]);
+      const { entries, input } = fixture;
+      input.bundleTools.requesterMcpListingKey = "alice";
+      const entry = { id: reason, parentId: null, timestamp: "2026-10-01T00:00:00Z" };
+      if (reason !== "new") {
+        const runtime = await fixture.prepare();
+        const { commit } = await runtime.prepareSystemPromptUpdate!("## Policy\nA");
+        expectDefined(commit, "in-history prompt commit")();
+        const { pinTools } = mocks.prepareAgentSession.mock.calls.at(-1)![0].clientToolPreparation;
+        pinTools([createStubTool("read")]);
+        await fixture.persist(runtime);
+      }
+      if (reason === "history") {
+        entries.push({
+          ...entry,
+          type: "compaction",
+          summary: "Earlier work.",
+          firstKeptEntryId: reason,
+          tokensBefore: 1,
+        });
+        Object.assign(fixture.sessionManager, { getBoundaryCount: () => 1 });
+      } else if (reason === "model-change") {
+        entries.push({ ...entry, type: "model_change", provider: "openai", modelId: "route-S" });
+        input.attempt.modelId = "route-S";
+      } else if (reason === "requester-mcp-listing") {
+        input.bundleTools.requesterMcpListingKey = "bob";
+      } else if (reason === "route:surface") {
+        input.toolBase.toolSurfaceRuntime.plan.exactGrantDisabledControls = true;
+      }
+      const runtime = await fixture.prepare();
+      const before = entries.length;
+      await runtime.prepareSystemPromptUpdate!("## Policy\nB");
+      expect(runtime.state.systemPromptSeries).toBe(`restarted:${reason}`);
+      expect(entries.slice(before)).toMatchObject(saved);
+    },
+  );
+
+  it("counts replies saved behind a checkpoint as made with it", async () => {
+    const fixture = createHistoryFixture();
+    Object.assign(fixture.promptState, { toolSurface: { tools: [createStubTool("read")] } });
+    const entry = (id: string, ms: number) => ({
+      id,
+      parentId: null,
+      timestamp: new Date(ms).toISOString(),
+    });
+    const checkpoint = { type: "custom", customType: "openclaw.system-prompt", data: {} } as const;
+    fixture.entries.push(
+      {
+        ...entry("start", 0),
+        type: "message",
+        message: { role: "user", content: "Start", timestamp: 0 },
+      },
+      {
+        ...entry("question", 1),
+        type: "message",
+        message: { role: "user", content: "Continue", timestamp: 1 },
+      },
+      { ...entry("restart", 3), ...checkpoint },
+      { ...entry("pin", 3), ...checkpoint },
+      {
+        ...entry("reply", 3),
+        type: "message",
+        message: makeAssistantMessageFixture({ timestamp: 2 }),
+      },
+    );
+    const { restoredTools } = (await fixture.prepare()).state;
+    expect(restoredTools).toEqual({ names: new Set(["read"]), since: new Date(1).toISOString() });
+  });
 
   it.each(["cachePrewarm", "cachedReply", "memoryFlush"] as const)(
     "preserves quoted update headings when a pinned %s reads earlier notes",

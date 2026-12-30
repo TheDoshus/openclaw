@@ -68,11 +68,13 @@ it("observes canonical request prefixes before managed cache consumption and ski
     [0, true, null],
     [10_000, false, [{ code: "tools", detail: "1 -> 1 tools; description: tool[1]" }]],
   ] as const;
+  const onReplyCompleted = vi.fn(async () => {});
 
   await submitEmbeddedAttemptPrompt({
     ...createBaseInput(),
     activeSession,
     onModelRequest: observeRequest,
+    onReplyCompleted,
     promptActiveSession: async (_prompt, options) => {
       options?.preflightResult?.(true);
       const request = async (context: Parameters<StreamFn>[1]) =>
@@ -97,4 +99,5 @@ it("observes canonical request prefixes before managed cache consumption and ski
   });
 
   expect(observeRequest.mock.calls[0]?.[1]).toMatchObject({ systemPrompt, tools: [tool] });
+  expect(onReplyCompleted).toHaveBeenCalledTimes(cases.length);
 });

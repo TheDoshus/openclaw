@@ -88,7 +88,7 @@ type EmbeddedAttemptSessionRuntimeState = {
   systemPromptText: string;
   systemPromptSeries?: ReturnType<typeof prepareSessionSystemPrompt>["seriesStatus"];
   /** Saved tool definitions that this turn reuses unchanged. */
-  restoredTools?: { names: ReadonlySet<string>; savedAt?: string };
+  restoredTools?: { names: ReadonlySet<string>; since?: string };
 };
 
 export async function prepareEmbeddedAttemptSessionRuntime(input: {
@@ -425,6 +425,9 @@ export async function prepareEmbeddedAttemptSessionRuntime(input: {
           if (wasFreshlyRendered || preparedPrompt !== projectedSystemPrompt) {
             freshSystemPrompt = preparedPrompt;
           }
+          if (sessionPromptState.pendingSystemPrompt?.restart) {
+            sessionPromptState.pendingSystemPrompt = undefined;
+          }
           const series = promptSeriesInput();
           const prepared = prepareSessionSystemPrompt({
             ...series,
@@ -439,8 +442,10 @@ export async function prepareEmbeddedAttemptSessionRuntime(input: {
           }
           let restartRecorded = false;
           if (prepared.restart && resources.session) {
-            await retireSystemPromptUpdates();
-            restartRecorded = true;
+            restartRecorded = !prepared.restartAwaitsReply;
+            if (restartRecorded) {
+              await retireSystemPromptUpdates();
+            }
             state.prePromptMessageCount -= resources.session.messages
               .slice(0, state.prePromptMessageCount)
               .filter(isPromptUpdate).length;
@@ -549,11 +554,14 @@ export async function prepareEmbeddedAttemptSessionRuntime(input: {
   const { activeSession, setActiveSessionSystemPrompt, settingsManager } = preparedAgentSession;
   sessionTools.refresh = preparedAgentSession.refreshTools;
   if (!sessionPromptState.pendingToolSurface && sessionPromptState.toolSurface?.tools) {
+    const { entries } = promptSeriesInput();
+    const checkpoint = entries.findLastIndex(
+      (entry) => entry.type === "custom" && entry.customType === "openclaw.system-prompt",
+    );
     state.restoredTools = {
       names: new Set(sessionPromptState.toolSurface.tools.map(({ name }) => name)),
-      savedAt: promptSeriesInput().entries.findLast(
-        (entry) => entry.type === "custom" && entry.customType === "openclaw.system-prompt",
-      )?.timestamp,
+      since: entries.findLast(({ type }, index) => type === "message" && index < checkpoint)
+        ?.timestamp,
     };
   }
   const recordCurrentTurnImageFailure = (count: number) => {

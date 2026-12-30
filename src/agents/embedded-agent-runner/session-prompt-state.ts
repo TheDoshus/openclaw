@@ -869,6 +869,7 @@ export function readSessionSentTools(
 
 export function beginSessionSystemPrompt(state: EmbeddedSessionPromptState): void {
   state.pendingSystemPrompt = undefined;
+  state.pendingToolSurface = undefined;
   state.historyBoundary = undefined;
 }
 
@@ -1006,7 +1007,7 @@ export function prepareSessionSystemPrompt(
         usageRanking: params.state.usageRanking?.snapshot,
         restart: false,
       };
-  const { state, routeKey } = params;
+  const { state } = params;
   let committed = false;
   const update = sections.length
     ? `${SYSTEM_PROMPT_UPDATE_HEADER}\n\n${sections.join("\n\n")}`
@@ -1034,6 +1035,7 @@ export function prepareSessionSystemPrompt(
           : undefined;
     },
     restart,
+    restartAwaitsReply: seriesStatus.startsWith("restarted:route:"),
     seriesStatus,
     commit: (restartRecorded = false) => {
       if (committed) {
@@ -1041,7 +1043,6 @@ export function prepareSessionSystemPrompt(
       }
       committed = true;
       state.pendingSystemPrompt = restartRecorded ? { ...next, restart: false } : next;
-      state.systemPromptRouteKey = routeKey;
     },
   };
 }
@@ -1055,6 +1056,21 @@ export async function retireSessionSystemPrompt(
   state.pendingSystemPrompt = undefined;
   state.systemPromptRouteKey = routeKey;
   await appendEntry("openclaw.system-prompt", { restart: true, routeKey });
+}
+
+export async function restartSessionSystemPrompt(
+  state: EmbeddedSessionPromptState,
+  appendEntry: (customType: string, data: unknown) => unknown,
+): Promise<void> {
+  const series = state.pendingSystemPrompt;
+  if (!series?.restart) {
+    return;
+  }
+  state.systemPrompt = undefined;
+  await appendEntry("openclaw.system-prompt", { restart: true, routeKey: series.routeKey });
+  state.systemPromptRouteKey = series.routeKey;
+  state.pendingSystemPrompt = { ...series, restart: false };
+  await persistSessionSystemPrompt(state, appendEntry);
 }
 
 export async function persistSessionSystemPrompt(

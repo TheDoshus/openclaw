@@ -1,6 +1,7 @@
 import { resolveCompactionThreshold } from "@openclaw/ai/internal/shared";
 import { resolveMaxTokensParam } from "@openclaw/ai/transports";
 import { estimateStringTokenPressure } from "@openclaw/normalization-core/cjk-chars";
+import { formatErrorMessage } from "../../../infra/errors.js";
 import { scheduledNoticePrompt } from "../../../infra/scheduled-notice.js";
 import { readRunOperatorAuthority } from "../../admitted-run-context.js";
 import {
@@ -35,6 +36,7 @@ import { readAttemptAccount } from "../session-fork-request.js";
 import {
   persistToolResultProjections,
   persistSessionSystemPrompt,
+  restartSessionSystemPrompt,
 } from "../session-prompt-state.js";
 import { resolveEmbeddedAgentApiKey } from "../stream-resolution.js";
 import { createAbortableError, isOpenClawAbortableWrapper } from "./abortable.js";
@@ -727,10 +729,28 @@ export async function runEmbeddedAttemptPromptPhase(
                 toolResultPromptProjectionState,
                 (customType, data) => sessionManager.appendCustomEntryAsync(customType, data),
               );
-              await persistSessionSystemPrompt(sessionPromptState, (customType, data) =>
-                sessionManager.appendCustomEntryAsync(customType, data),
-              );
+              if (!sessionPromptState.pendingSystemPrompt?.restart) {
+                await persistSessionSystemPrompt(sessionPromptState, (customType, data) =>
+                  sessionManager.appendCustomEntryAsync(customType, data),
+                );
+              }
             });
+          }
+        },
+        onReplyCompleted: async () => {
+          if (!sessionPromptState.pendingSystemPrompt?.restart) {
+            return;
+          }
+          try {
+            await withTranscriptWrite(() =>
+              restartSessionSystemPrompt(sessionPromptState, (customType, data) =>
+                sessionManager.appendCustomEntryAsync(customType, data),
+              ),
+            );
+          } catch (error) {
+            log.warn(
+              `[prompt-cache] failed to save the new system prompt: ${formatErrorMessage(error)}`,
+            );
           }
         },
         ...(promptBuildPrependContext ? { prependContext: promptBuildPrependContext } : {}),

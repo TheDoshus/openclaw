@@ -6,6 +6,7 @@ import { estimateLlmBoundaryTokenPressure } from "../embedded-agent-runner/run/p
 import { makeAssistantMessageFixture } from "../test-helpers/assistant-message-fixtures.js";
 import {
   type ContextHandoffRecord,
+  mayHoldPartialMeasurement,
   mayUseSwitchView,
   nextRequestView,
   resolveHandoffMaxBytes,
@@ -791,6 +792,23 @@ it("repeats a returning model's view after later text measured a larger cap", ()
   expect(again?.messages.slice(0, opening.length)).toEqual(opening);
   expect(measuredForSwitch).toBe(1);
 });
+
+it.each([
+  { stopReason: "error", text: [], partial: false },
+  { stopReason: "aborted", text: [], partial: false },
+  { stopReason: "error", text: ["Half"], partial: true },
+] as const)(
+  "counts another model's reply that ended with $stopReason after $text: $partial",
+  ({ stopReason, text, partial }) => {
+    const failed = makeAssistantMessageFixture({
+      provider: "openai",
+      model: "gpt-failed",
+      stopReason,
+      content: text.map((half) => ({ type: "text", text: half })),
+    });
+    expect(mayHoldPartialMeasurement([userTurn("Hi"), failed], "openai/gpt-answers")).toBe(partial);
+  },
+);
 
 describe("idle return", () => {
   const MINUTE = 60_000;

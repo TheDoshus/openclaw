@@ -27,7 +27,8 @@ const CHECKPOINT = CHECKPOINT_SECTIONS.map((title) => `## ${title}\n- carried-by
 );
 
 const LARGE_TOOL = "large_record_lookup";
-const requests: Array<"answer" | "summary"> = [];
+const REFUSED_MODEL = "refused-model";
+const requests: Array<"answer" | "refused" | "summary"> = [];
 const answers: string[] = [];
 const hooks: {
   assemble?: (messages: AgentMessage[]) => AgentMessage[];
@@ -38,6 +39,8 @@ let agentDefaults: NonNullable<NonNullable<OpenClawConfig["agents"]>["defaults"]
 let pluginDir = "";
 let measured = 1_000;
 let withEngine = false;
+let withRefusedPrimary = false;
+let workspaceDir = "";
 let route = { provider: "", model: "" };
 
 const write = (response: Parameters<typeof writeOpenAiResponsesText>[0], text: string) =>
@@ -52,7 +55,14 @@ const chat = createChatFixture("measured-chat-size", {
   configure: (config, model) => {
     route = { provider: model.providerId, model: model.modelId };
     const params = { transport: "sse", openaiWsWarmup: false };
-    agentDefaults = { ...config.agents?.defaults, models: { [model.modelRef]: { params } } };
+    agentDefaults = {
+      ...config.agents?.defaults,
+      models: { [model.modelRef]: { params } },
+      ...(withRefusedPrimary
+        ? { model: { primary: `refused/${REFUSED_MODEL}`, fallbacks: [model.modelRef] } }
+        : {}),
+    };
+    workspaceDir = agentDefaults.workspace ?? "";
     return {
       ...config,
       agents: { ...config.agents, defaults: agentDefaults },
@@ -73,11 +83,21 @@ const chat = createChatFixture("measured-chat-size", {
             ...model.config,
             models: [buildOpenAiResponsesTestModel(model.modelId, WINDOW, 4_096)],
           },
+          refused: {
+            ...model.config,
+            models: [buildOpenAiResponsesTestModel(REFUSED_MODEL, 5 * WINDOW, 4_096)],
+          },
         },
       },
     };
   },
   respond: async (body, _sessionId, response) => {
+    if (JSON.parse(body).model === REFUSED_MODEL) {
+      requests.push("refused");
+      response.writeHead(503, { "content-type": "application/json" });
+      response.end(JSON.stringify({ error: { message: "Overloaded", type: "overloaded_error" } }));
+      return undefined;
+    }
     if (body.includes(SUMMARY_REQUEST)) {
       requests.push("summary");
       write(response, CHECKPOINT);
@@ -186,12 +206,16 @@ const writeAgentSettings = async () => {
   await fs.mkdir(agentDir, { recursive: true });
   await fs.writeFile(
     path.join(agentDir, "settings.json"),
-    JSON.stringify({ compaction: { keepRecentTokens: 1_000 } }),
+    JSON.stringify({
+      compaction: { keepRecentTokens: 1_000 },
+      retry: { provider: { maxRetries: 0 } },
+    }),
   );
 };
 
 beforeEach(async () => {
   withEngine = false;
+  withRefusedPrimary = false;
   hooks.assemble = undefined;
   hooks.unavailable = false;
   requests.length = 0;
@@ -319,6 +343,37 @@ it("uses the measured size after several replies and a restart", async () => {
   await send(key, "Fourth");
   expect(requests).toEqual(["answer"]);
   expect(answers.at(-1)!.length).toBeGreaterThan(olderLength * 20);
+}, 180_000);
+
+it("keeps a fallback's prompt and measured size when the primary refuses again", async () => {
+  withRefusedPrimary = true;
+  await start();
+  const key = "agent:main:refused-primary";
+  measured = 5_000;
+  await send(key, "First");
+  await seedHistory(key, 10, {
+    ...route,
+    usage: {
+      ...createZeroUsageFixture(),
+      input: 150_000,
+      totalTokens: 150_000,
+      contextUsage: { state: "available", promptTokens: 150_000, totalTokens: 150_000 },
+    },
+  });
+  await fs.writeFile(path.join(workspaceDir, "AGENTS.md"), "# Rules\n\nAnswer in one line.\n");
+  await send(key, "Second");
+  expect(requests).toEqual(["refused", "answer", "refused", "answer"]);
+  const [first, second] = answers.map((body) => JSON.parse(body));
+  expect(second.instructions).toEqual(first.instructions);
+  expect(second.tools).toEqual(first.tools);
+  expect(second.input.slice(0, first.input.length)).toEqual(first.input);
+  expect(JSON.stringify(second.input.slice(first.input.length))).toContain("Answer in one line.");
+  await waitForSessionMaintenance(key);
+  await chat.restart();
+  requests.length = 0;
+  await send(key, "Third");
+  expect(requests).toEqual(["refused", "answer"]);
+  expect(JSON.parse(answers.at(-1)!).instructions).toEqual(first.instructions);
 }, 180_000);
 
 it("measures the chat again when a restart brings older messages back", async () => {

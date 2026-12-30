@@ -309,7 +309,7 @@ describe("provider count at the start of a turn", () => {
       arrange: ({ input }) => {
         input.prepared.sessionRuntime.state.restoredTools = {
           names: new Set(["read"]),
-          savedAt: new Date(3).toISOString(),
+          since: new Date(3).toISOString(),
         };
       },
     }),
